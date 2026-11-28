@@ -50,6 +50,11 @@
   #toast.show { opacity: 1; }
   /* index.html?projector : the copy shown in the window listens for presses and hides the buttons */
   body.projector #controls, body.projector #hint, body.projector #toast { display: none; }
+  #stats {
+    display: none; position: fixed; left: 0; right: 0; bottom: 1.2vh; text-align: center;
+    font: clamp(11px, 2.2vh, 22px) sans-serif; color: #8a8a8a; letter-spacing: 0.02em;
+  }
+  body.projector #stats:not(:empty) { display: block; }
 </style>
 </head>
 <body>
@@ -62,6 +67,7 @@
      target="_blank" rel="noopener">♥ Donate</a>
 </div>
 <div id="toast"></div>
+<div id="stats"></div>
 <script>
 "use strict";
 
@@ -269,9 +275,63 @@ if (typeof document !== "undefined") {
       .catch(() => {});
   }
 
+  // --- Press counts (projector only), kept in this browser's storage ---
+  // Each projector counts the presses it receives. On start it also collects presses the
+  // relay is still holding (ntfy.sh keeps them about 12 hours) from while it was off.
+  // Duplicates are skipped by message id. Add &reset to the address once to zero the counts.
+  const loadedAt = Date.now();
+  let counts = { flurry: 0, fireworks: 0, days: {}, ids: [], lastTime: 0 };
+  const countsKey = () => "cd-counts-" + cdRemote.topic;
+  const dayKey = d => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") +
+                      "-" + String(d.getDate()).padStart(2, "0");
+  function loadCounts() {
+    try { const c = JSON.parse(localStorage.getItem(countsKey())); if (c) counts = Object.assign(counts, c); }
+    catch (e) {}
+  }
+  function saveCounts() {
+    try { localStorage.setItem(countsKey(), JSON.stringify(counts)); } catch (e) {}
+  }
+  function countPress(ev, action) {                 // returns false if already counted
+    if (ev.time && ev.time < counts.lastTime) return false;   // older than what we've counted
+    if (ev.id) {
+      if (counts.ids.includes(ev.id)) return false;
+      counts.ids.push(ev.id);
+      if (counts.ids.length > 300) counts.ids.splice(0, counts.ids.length - 300);
+    }
+    const t = ev.time || Math.floor(Date.now() / 1000);
+    counts[action]++;
+    const day = counts.days[dayKey(new Date(t * 1000))] ||= { flurry: 0, fireworks: 0 };
+    day[action]++;
+    counts.lastTime = Math.max(counts.lastTime, t);
+    saveCounts(); showCounts();
+    return true;
+  }
+  function showCounts() {
+    const t = counts.days[dayKey(new Date())] || { flurry: 0, fireworks: 0 };
+    const fl = counts.flurry, fw = counts.fireworks;
+    cdRemote.counts = { flurry: fl, fireworks: fw, today: t.flurry + t.fireworks };
+    document.getElementById("stats").textContent =
+      "❄ " + fl + (fl === 1 ? " flurry" : " flurries") + "  ·  ✨ " + fw +
+      (fw === 1 ? " firework show" : " firework shows") + "  ·  " + (t.flurry + t.fireworks) + " today";
+  }
+  function setupCounts() {
+    const params = new URLSearchParams(location.search);
+    if (params.has("reset")) {                       // zero the counts and count from now on
+      counts.lastTime = Math.floor(Date.now() / 1000);
+      saveCounts();
+      params.delete("reset");                        // so a reload doesn't reset again
+      history.replaceState(null, "", location.pathname + "?" + params.toString().replace(/=(&|$)/g, "$1"));
+    }
+    else loadCounts();
+    showCounts();
+    setInterval(showCounts, 60000);                  // keeps "today" right after midnight
+  }
+
   const lastSeen = {};
   function listen() {
-    const es = new EventSource(relayUrl + "/sse");
+    setupCounts();
+    // since= asks the relay for presses made while this projector was off
+    const es = new EventSource(relayUrl + "/sse?since=" + (counts.lastTime || "all"));
     es.onopen = () => { cdRemote.status = "listening"; };
     es.onerror = () => { cdRemote.status = "reconnecting"; };   // EventSource retries by itself
     es.onmessage = e => {
@@ -280,6 +340,8 @@ if (typeof document !== "undefined") {
         if (ev.event && ev.event !== "message") return;
         const msg = JSON.parse(ev.message);
         if (msg.from === clientId || !["flurry", "fireworks"].includes(msg.action)) return;
+        if (!countPress(ev, msg.action)) return;      // already counted (a repeat after reconnecting)
+        if (ev.time && ev.time * 1000 < loadedAt - 10000) return;   // catch-up: count, don't replay
         const now = performance.now();               // at most one of each per 0.7 s
         if (now - (lastSeen[msg.action] || 0) < 700) return;
         lastSeen[msg.action] = now;

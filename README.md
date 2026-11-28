@@ -76,6 +76,17 @@ comes from: the web page from its GitHub Pages address, and each Pi from the rep
   config used by the site and by every Pi. A fork that keeps a `repo` setting would share
   your channel, so forks should clear it or change `channel`.
 
+### Press counts
+
+A browser projector (`?projector`) shows a small line at the bottom, e.g.
+`❄ 142 flurries · ✨ 87 firework shows · 31 today`. Each projector keeps its own count in
+its browser's storage, so it survives reloads and restarts. When it starts, it also counts
+presses made while it was off, as long as the relay still holds them (ntfy.sh keeps them for
+about 12 hours). Those are counted but not replayed. Daily totals are kept too.
+
+To start the counts again from zero, open the projector page once with `&reset` on the end,
+e.g. `.../ChristmasCountdown/?projector&reset`.
+
 Anyone who can press the public buttons can already make it snow, so the channel isn't a
 secret. Projectors ignore anything except Flurry and Fireworks, act on each at most once
 every 0.7 s, and the web buttons have a short cooldown.
