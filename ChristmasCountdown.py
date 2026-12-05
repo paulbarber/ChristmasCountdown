@@ -140,6 +140,7 @@ def shade(hex_colour, f):
 
 def main():
     import tkinter as tk
+    import tkinter.font as tkfont
 
     root = tk.Tk()
     print("Christmas Countdown: version", VERSION)
@@ -170,12 +171,24 @@ def main():
     canvas.pack()
 
     # Create text items once; update their text in place
-    title = canvas.create_text(w2, h1, text="Christmas",
-                               fill="red", font=("Times", fh1))
-    canvas.create_text(w2, h2, text="Countdown!",
-                       fill="red", font=("Times", fh1))
-    t1 = canvas.create_text(w2, h3, fill="green", font=("Times", fh2))
-    t2 = canvas.create_text(w2, h4, fill="green", font=("Times", fh2))
+    # Fonts sized in pixels (negative size; positive would be points, which come out
+    # bigger), and shrunk to fit the width on narrower screens such as 4:3 projectors.
+    f_title = tkfont.Font(family="Times", size=-fh1)
+    f_t1 = tkfont.Font(family="Times", size=-fh2)
+    f_t2 = tkfont.Font(family="Times", size=-fh2)
+    max_w = 0.94 * w
+    f_ref = tkfont.Font(family="Times", size=-100)   # text width scales with font size
+
+    def fit(font, base, texts):
+        widest = max(f_ref.measure(t) for t in texts) * base / 100.0
+        px = base if widest <= max_w else max(8, int(base * max_w / widest))
+        if font.cget("size") != -px:
+            font.configure(size=-px)
+
+    title = canvas.create_text(w2, h1, text="Christmas", fill="red", font=f_title)
+    canvas.create_text(w2, h2, text="Countdown!", fill="red", font=f_title)
+    t1 = canvas.create_text(w2, h3, fill="green", font=f_t1)
+    t2 = canvas.create_text(w2, h4, fill="green", font=f_t2)
 
     # each flake: [item, dx, dy, temporary]
     flakes = []
@@ -188,6 +201,9 @@ def main():
 
     def update():
         heading, line1, line2 = countdown_state(datetime.now())
+        fit(f_title, fh1, (heading, "Countdown!"))
+        fit(f_t1, fh2, (line1,))
+        fit(f_t2, fh2, (line2,))
         canvas.itemconfigure(title, text=heading)
         canvas.itemconfigure(t1, text=line1)
         canvas.itemconfigure(t2, text=line2)
