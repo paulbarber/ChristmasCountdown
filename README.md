@@ -16,13 +16,52 @@ In short, on Raspberry Pi OS Lite:
 
 ## Use
 
-To run it by hand from the Pi's own console (not inside a desktop session or over SSH):
+### From the command line (over SSH)
+
+Log in from another computer with `ssh yourname@countdown.local` (the username and
+hostname set in Raspberry Pi Imager), then:
+
+| To… | Run |
+|---|---|
+| Restart the countdown (e.g. after changing settings) | `pkill -f ChristmasCountdown.py` |
+| Update to the latest version and restart | `cd ~/ChristmasCountdown && git pull && pkill -f ChristmasCountdown.py` |
+| Restart the whole Pi | `sudo reboot` |
+| Shut down safely | `sudo poweroff` (wait for the green light to stop, then unplug) |
+
+With auto-start set up as in [SETUP.md](SETUP.md), the countdown starts again by itself a few
+seconds after `pkill` stops it, so `pkill` acts as a restart. To stop it for good, turn
+auto-start off with `sudo raspi-config nonint do_boot_behaviour B1 && sudo reboot`
+(and `B2` instead of `B1` to turn it back on).
+
+### By hand on the Pi's own screen
+
+Without auto-start, from the Pi's own console (not inside a desktop session or over SSH):
 
     ./RUN_ChristmasCountdown.sh     # start
     ./STOP_ChristmasCountdown.sh    # stop
 
 Escape or Ctrl-C in the window also quits. The scripts find each other relative to their
 own folder, so the repo can live anywhere.
+
+### Fitting the text to your window
+
+If the projected picture is wider than your window, keep the text inside the part the
+window shows with a `local_config.json` file next to `ChristmasCountdown.py`. It isn't in
+git, so `git pull` never overwrites it and each Pi can have its own settings.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `text_width` | Fraction of the picture's width the text must fit inside, e.g. `0.7` if the window shows the middle 70% | `0.94` |
+| `text_scale` | Text size: `1.0` is the normal size, `1.2` is 20% bigger | `1.0` |
+| `text_shift` | Moves the text sideways, as a fraction of the width (`-0.1` = left, `0.1` = right) | `0.0` |
+
+Any line that would be wider than `text_width` is shrunk to fit, so `text_scale` can be set
+generously. The snow still fills the whole picture. For example:
+
+    echo '{"text_width": 0.7, "text_scale": 1.2}' > ~/ChristmasCountdown/local_config.json
+    pkill -f ChristmasCountdown.py
+
+Adjust and repeat until it looks right. Delete the file to go back to the defaults.
 
 ## Browser version
 
