@@ -300,7 +300,8 @@ if (typeof document !== "undefined") {
     }
     const t = ev.time || Math.floor(Date.now() / 1000);
     counts[action]++;
-    const day = counts.days[dayKey(new Date(t * 1000))] ||= { flurry: 0, fireworks: 0 };
+    const dk = dayKey(new Date(t * 1000));
+    const day = counts.days[dk] || (counts.days[dk] = { flurry: 0, fireworks: 0 });   // (no ||= : old tablets)
     day[action]++;
     counts.lastTime = Math.max(counts.lastTime, t);
     saveCounts(); showCounts();
