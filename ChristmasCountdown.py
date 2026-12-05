@@ -133,6 +133,33 @@ def listen(url, actions, stop=None):
         backoff = min(backoff * 2, 60)
 
 
+def load_display(folder=HERE):
+    """Per-Pi text layout from local_config.json (not in git, so each window can differ).
+
+    text_scale  text size; 1.0 is the original size, 1.2 is 20% bigger
+    text_width  fraction of the picture's width the text must fit inside, e.g. 0.7
+                when the window only shows the middle 70% of the projected picture
+    text_shift  moves the text sideways, as a fraction of the width (+ right, - left)
+    """
+    d = {"text_scale": 1.0, "text_width": 0.94, "text_shift": 0.0}
+    path = os.path.join(folder, "local_config.json")
+    try:
+        with open(path) as f:
+            user = json.load(f)
+        for k in d:
+            if k in user:
+                d[k] = float(user[k])
+        print("Display settings from local_config.json:", d, flush=True)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError) as e:
+        print("Ignoring local_config.json (%s)" % e, flush=True)
+    d["text_scale"] = min(max(d["text_scale"], 0.2), 5.0)
+    d["text_width"] = min(max(d["text_width"], 0.1), 1.0)
+    d["text_shift"] = min(max(d["text_shift"], -0.5), 0.5)
+    return d
+
+
 def shade(hex_colour, f):
     r, g, b = (int(hex_colour[i:i + 2], 16) for i in (1, 3, 5))
     return "#%02x%02x%02x" % (int(r * f), int(g * f), int(b * f))
@@ -150,10 +177,14 @@ def main():
     # w, h = 800, 600
     print("w, h:", w, h)
 
-    w2 = w // 2
+    disp = load_display()
+    w2 = int(w / 2 + disp["text_shift"] * w)   # centre of the text
     h1, h2 = 0.22 * h, 0.42 * h     # title lines
     h3, h4 = 0.68 * h, 0.82 * h     # time-to-go lines
-    fh1, fh2, fh3 = h // 6, h // 8, h // 16  # font sizes
+    # text sizes in pixels (scale 1.0 matches the original look), snowflake size
+    fh1 = int(0.22 * h * disp["text_scale"])
+    fh2 = int(0.167 * h * disp["text_scale"])
+    fh3 = h // 16
 
     nsf = 30                 # number of snowflakes
     speed = h / 300.0        # fall speed
@@ -171,12 +202,11 @@ def main():
     canvas.pack()
 
     # Create text items once; update their text in place
-    # Fonts sized in pixels (negative size; positive would be points, which come out
-    # bigger), and shrunk to fit the width on narrower screens such as 4:3 projectors.
+    # Fonts sized in pixels (negative size), each line shrunk if needed to fit inside
+    # text_width of the picture (see load_display / local_config.json).
     f_title = tkfont.Font(family="Times", size=-fh1)
-    f_t1 = tkfont.Font(family="Times", size=-fh2)
-    f_t2 = tkfont.Font(family="Times", size=-fh2)
-    max_w = 0.94 * w
+    f_time = tkfont.Font(family="Times", size=-fh2)      # both time lines share one size
+    max_w = disp["text_width"] * w
     f_ref = tkfont.Font(family="Times", size=-100)   # text width scales with font size
 
     def fit(font, base, texts):
@@ -187,8 +217,11 @@ def main():
 
     title = canvas.create_text(w2, h1, text="Christmas", fill="red", font=f_title)
     canvas.create_text(w2, h2, text="Countdown!", fill="red", font=f_title)
-    t1 = canvas.create_text(w2, h3, fill="green", font=f_t1)
-    t2 = canvas.create_text(w2, h4, fill="green", font=f_t2)
+    t1 = canvas.create_text(w2, h3, fill="green", font=f_time)
+    t2 = canvas.create_text(w2, h4, fill="green", font=f_time)
+    # Size for the widest these lines can get, so the text doesn't change size each second
+    widest_title = ("Christmas", "New Year", "Countdown!")
+    widest_time = ("888 days 88 hours", "88 mins 88 seconds", "It's Christmas Day!")
 
     # each flake: [item, dx, dy, temporary]
     flakes = []
@@ -201,9 +234,8 @@ def main():
 
     def update():
         heading, line1, line2 = countdown_state(datetime.now())
-        fit(f_title, fh1, (heading, "Countdown!"))
-        fit(f_t1, fh2, (line1,))
-        fit(f_t2, fh2, (line2,))
+        fit(f_title, fh1, widest_title)
+        fit(f_time, fh2, widest_time)
         canvas.itemconfigure(title, text=heading)
         canvas.itemconfigure(t1, text=line1)
         canvas.itemconfigure(t2, text=line2)

@@ -72,6 +72,27 @@ About 30 seconds after the reboot the countdown should appear on the projector.
 If the countdown crashes, or someone presses Escape on an attached keyboard, it restarts by
 itself.
 
+## Fitting the text to your window
+
+If the projected picture is wider than your window, the text can be kept inside the part
+of the picture the window shows. These settings live in `local_config.json` on each Pi
+(it isn't in git, so `git pull` never overwrites it and each Pi can be set differently):
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `text_width` | Fraction of the picture's width the text must fit inside | `0.94` |
+| `text_scale` | Text size: `1.0` is the original size, `1.2` is 20% bigger | `1.0` |
+| `text_shift` | Moves the text sideways, as a fraction of the width (`-0.1` = left, `0.1` = right) | `0.0` |
+
+For example, if the window shows roughly the middle 70% of the picture:
+
+    echo '{"text_width": 0.7, "text_scale": 1.2}' > ~/ChristmasCountdown/local_config.json
+    pkill -f ChristmasCountdown.py
+
+The countdown restarts by itself with the new settings. The text is as big as
+`text_scale` asks, but any line that would be wider than `text_width` is shrunk to fit.
+Delete the file to go back to the defaults. The snow still fills the whole picture.
+
 ## Remote buttons
 
 Nothing to set up: the Pi listens for Flurry and Fireworks presses on the web page as soon
