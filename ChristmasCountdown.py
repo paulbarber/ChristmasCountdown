@@ -22,13 +22,16 @@ import os
 import queue
 import random
 import re
+import socket
+import ssl
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACTIONS = ("flurry", "fireworks")
 
@@ -85,7 +88,12 @@ def topic_for(channel, repo):
 
 
 def load_remote(folder=HERE):
-    """Return (relay_topic_url, repo) or (None, reason)."""
+    """Return (relay, repo) or (None, reason).
+
+    relay is {"kind": "mqtt", "url": "mqtts://host:8883", "topic": ...} when config.json's
+    "relay" is a wss:// MQTT broker (the default), or {"kind": "ntfy", "url": ...} for an
+    https:// ntfy server you host yourself.
+    """
     try:
         with open(os.path.join(folder, "config.json")) as f:
             cfg = json.load(f)
@@ -96,11 +104,119 @@ def load_remote(folder=HERE):
     repo = norm_repo(cfg.get("repo")) or repo_from_git(folder)
     if not repo:
         return None, "can't tell which repo this is; set \"repo\" in config.json"
-    return cfg["relay"].rstrip("/") + "/" + topic_for(cfg["channel"], repo), repo
+    topic = topic_for(cfg["channel"], repo)
+    relay = cfg["relay"].rstrip("/")
+    scheme = urllib.parse.urlparse(relay).scheme.lower()
+    if scheme in ("ws", "wss"):
+        # The web page uses the broker's WebSocket port; the Pi uses its MQTT port, which
+        # is 8883 (TLS) on public brokers unless "relay_pi" in config.json says otherwise.
+        pi = cfg.get("relay_pi") or "mqtts://%s:8883" % urllib.parse.urlparse(relay).hostname
+        return {"kind": "mqtt", "url": pi, "topic": topic}, repo
+    return {"kind": "ntfy", "url": relay + "/" + topic, "topic": topic}, repo
+
+
+def _queue_action(action, last, actions):
+    now = time.monotonic()                        # at most one of each per 0.7 s
+    if action in ACTIONS and now - last.get(action, 0) >= 0.7:
+        last[action] = now
+        actions.put(action)
+
+
+# --- Minimal MQTT 3.1.1 subscriber (standard library only) ---
+
+def _mqtt_str(t):
+    b = t.encode("utf-8")
+    return len(b).to_bytes(2, "big") + b
+
+
+def _mqtt_packet(ptype, body):
+    n, length = len(body), bytearray()
+    while True:
+        d, n = n % 128, n // 128
+        length.append(d | (128 if n else 0))
+        if not n:
+            return bytes([ptype]) + bytes(length) + body
+
+
+def _recv_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ConnectionError("broker closed the connection")
+        data += chunk
+    return data
+
+
+def _mqtt_read(sock):
+    ptype = _recv_exact(sock, 1)[0]
+    length, mul = 0, 1
+    while True:
+        b = _recv_exact(sock, 1)[0]
+        length += (b & 127) * mul
+        mul *= 128
+        if not b & 128:
+            break
+    return ptype, _recv_exact(sock, length) if length else b""
+
+
+def mqtt_listen(url, topic, actions, stop=None, keepalive=60):
+    """Background thread: subscribe to the MQTT topic and queue known actions."""
+    u = urllib.parse.urlparse(url)
+    tls = u.scheme.lower() == "mqtts"
+    host, port = u.hostname, u.port or (8883 if tls else 1883)
+    backoff, last = 5, {}
+    while not (stop and stop.is_set()):
+        sock = None
+        try:
+            sock = socket.create_connection((host, port), timeout=30)
+            if tls:
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            sock.settimeout(keepalive / 2)
+            cid = "xmascd-pi-%08x" % random.getrandbits(32)
+            sock.sendall(_mqtt_packet(0x10, _mqtt_str("MQTT") + bytes([4, 0x02]) +
+                                      keepalive.to_bytes(2, "big") + _mqtt_str(cid)))
+            ptype, body = _mqtt_read(sock)
+            if ptype != 0x20 or len(body) < 2 or body[1] != 0:
+                raise ConnectionError("broker refused the connection (%r)" % body)
+            sock.sendall(_mqtt_packet(0x82, b"\x00\x01" + _mqtt_str(topic) + b"\x00"))
+            print("Remote buttons: listening on %s" % host, flush=True)
+            backoff, awaiting_pong = 5, False
+            while not (stop and stop.is_set()):
+                try:
+                    ptype, body = _mqtt_read(sock)
+                except socket.timeout:
+                    if awaiting_pong:
+                        raise ConnectionError("no reply from broker")
+                    sock.sendall(b"\xc0\x00")            # PINGREQ
+                    awaiting_pong = True
+                    continue
+                awaiting_pong = False
+                if ptype >> 4 == 3:                       # PUBLISH
+                    off = 2 + int.from_bytes(body[:2], "big")
+                    if (ptype >> 1) & 3:
+                        off += 2                          # QoS 1/2 carry a packet id
+                    try:
+                        _queue_action(json.loads(body[off:].decode("utf-8")).get("action"), last, actions)
+                    except (ValueError, AttributeError, UnicodeDecodeError):
+                        pass
+        except Exception as e:                    # network down, broker restarting, ...
+            print("Remote buttons: %s; retrying in %ds" % (e, backoff), flush=True)
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if stop and stop.wait(backoff):
+            return
+        if not stop:
+            time.sleep(backoff)
+        backoff = min(backoff * 2, 60)
 
 
 def listen(url, actions, stop=None):
-    """Background thread: stream messages from the relay and queue known actions."""
+    """Background thread: stream messages from a (self-hosted) ntfy relay and queue actions."""
     backoff = 5
     last = {}
     while not (stop and stop.is_set()):
@@ -120,10 +236,7 @@ def listen(url, actions, stop=None):
                         action = json.loads(ev.get("message", "")).get("action")
                     except (ValueError, AttributeError):
                         continue
-                    now = time.monotonic()        # at most one of each per 0.7 s
-                    if action in ACTIONS and now - last.get(action, 0) >= 0.7:
-                        last[action] = now
-                        actions.put(action)
+                    _queue_action(action, last, actions)
         except Exception as e:                    # network down, relay restarting, ...
             print("Remote buttons: %s; retrying in %ds" % (e, backoff), flush=True)
         if stop and stop.wait(backoff):
@@ -329,10 +442,14 @@ def main():
 
     # --- Remote buttons from the web page ---
     actions = queue.Queue()
-    url, info = load_remote()
-    if url:
-        print("Remote buttons: channel for", info, flush=True)
-        threading.Thread(target=listen, args=(url, actions), daemon=True).start()
+    relay, info = load_remote()
+    if relay:
+        print("Remote buttons: %s channel for %s" % (relay["kind"], info), flush=True)
+        if relay["kind"] == "mqtt":
+            args, target = (relay["url"], relay["topic"], actions), mqtt_listen
+        else:
+            args, target = (relay["url"], actions), listen
+        threading.Thread(target=target, args=args, daemon=True).start()
     else:
         print("Remote buttons off:", info, flush=True)
 

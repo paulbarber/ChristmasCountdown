@@ -79,8 +79,13 @@ and **Donate** (opens the Christmas Countdown JustGiving page in a new tab).
 
 When someone presses **Flurry** or **Fireworks** on the web page, the same effect plays on
 every projector linked to this repo, as well as on their own screen. Presses travel through
-[ntfy.sh](https://ntfy.sh), a free public message relay that needs no account. Each press
-sends only the button name and a random id.
+the free public [HiveMQ MQTT broker](https://www.hivemq.com/mqtt/free-mqtt-broker/), which
+needs no account: the web page connects over a secure WebSocket and the Pi over MQTT with
+TLS, both with small built-in clients (no libraries). Each press sends only the button name
+and random ids.
+
+(Until December 2026 this used ntfy.sh, but ntfy.sh now refuses messages sent from web pages
+on other sites. A self-hosted ntfy server still works: see `relay` below.)
 
 Projectors that listen:
 
@@ -94,7 +99,8 @@ Projectors that listen:
 | Setting | Meaning |
 |---|---|
 | `remote_buttons` | `true` to link the web page and projectors, `false` to turn it off |
-| `relay` | The ntfy server to use, `https://ntfy.sh` by default (or your own ntfy server) |
+| `relay` | The message relay. A `wss://` address is an MQTT broker's WebSocket, used by the web page (default `wss://broker.hivemq.com:8884/mqtt`). An `https://` address is an ntfy server you host yourself |
+| `relay_pi` | The same MQTT broker as the Pi connects to it, default `mqtts://broker.hivemq.com:8883`. Not used with ntfy. Another public broker works too, e.g. `wss://broker.emqx.io:8084/mqtt` with `mqtts://broker.emqx.io:8883` |
 | `channel` | Any random text. Change it to start a fresh, separate channel |
 | `repo` | Leave empty unless hosting somewhere other than GitHub Pages (see below) |
 
@@ -119,9 +125,10 @@ comes from: the web page from its GitHub Pages address, and each Pi from the rep
 
 A browser projector (`?projector`) shows a small line at the bottom, e.g.
 `❄ 142 flurries · ✨ 87 firework shows · 31 today`. Each projector keeps its own count in
-its browser's storage, so it survives reloads and restarts. When it starts, it also counts
-presses made while it was off, as long as the relay still holds them (ntfy.sh keeps them for
-about 12 hours). Those are counted but not replayed. Daily totals are kept too.
+its browser's storage, so it survives reloads and restarts. It counts the presses it
+receives while it is running; an MQTT broker keeps no history, so presses made while that
+projector was off aren't counted (a self-hosted ntfy relay can catch those up). Daily totals
+are kept too.
 
 To start the counts again from zero, open the projector page once with `&reset` on the end,
 e.g. `.../ChristmasCountdown/?projector&reset`.

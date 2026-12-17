@@ -1,6 +1,7 @@
 {
   "remote_buttons": true,
-  "relay": "https://ntfy.sh",
+  "relay": "wss://broker.hivemq.com:8884/mqtt",
+  "relay_pi": "mqtts://broker.hivemq.com:8883",
   "channel": "N2EHNyT38ohz5_rX",
   "repo": ""
 }

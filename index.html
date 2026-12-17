@@ -253,7 +253,7 @@ if (typeof document !== "undefined") {
   if (projector) document.body.classList.add("projector");
   const clientId = Math.random().toString(36).slice(2, 10);
   const cdRemote = window.cdRemote = { status: "off", projector, received: [] };
-  let relayUrl = null;
+  let relay = null;     // { send(action), listen(handler) } for whichever relay config.json names
 
   async function setupRemote() {
     try {
@@ -261,23 +261,123 @@ if (typeof document !== "undefined") {
       if (!cfg.remote_buttons || !cfg.relay || !cfg.channel) return;
       const repo = normRepo(cfg.repo) || siteRepo(location);
       const topic = await topicFor(cfg.channel, repo);
-      relayUrl = String(cfg.relay).replace(/\/+$/, "") + "/" + topic;
-      Object.assign(cdRemote, { status: "ready", repo, topic });
+      const base = String(cfg.relay).replace(/\/+$/, "");
+      // wss://... is an MQTT broker (the default); https://... is an ntfy server you host yourself
+      relay = /^wss?:\/\//i.test(base) ? mqttRelay(base, topic) : ntfyRelay(base + "/" + topic);
+      Object.assign(cdRemote, { repo, topic, transport: relay.name });
       if (projector) listen();
     } catch (e) { cdRemote.status = "off"; }   // e.g. opened as a local file: buttons still work locally
   }
 
   function send(action) {
-    if (!relayUrl || projector) return;
-    // text/plain body keeps this a "simple" request, so no CORS preflight is needed
-    fetch(relayUrl, { method: "POST", body: JSON.stringify({ action, from: clientId }) })
-      .then(r => { if (r.ok) toast("Sent to the window ✓"); })
-      .catch(() => {});
+    if (relay && !projector) relay.send(action);
+  }
+
+  // --- ntfy relay (self-hosted only: ntfy.sh refuses presses from web pages since Dec 2026) ---
+  function ntfyRelay(url) {
+    cdRemote.status = "ready";
+    return {
+      name: "ntfy",
+      send(action) {
+        // text/plain body keeps this a "simple" request, so no CORS preflight is needed
+        fetch(url, { method: "POST", body: JSON.stringify({ action, from: clientId }) })
+          .then(r => { if (r.ok) toast("Sent to the window ✓"); })
+          .catch(() => {});
+      },
+      listen(handler) {
+        // since= asks the relay for presses made while this projector was off
+        const es = new EventSource(url + "/sse?since=" + (counts.lastTime || "all"));
+        es.onopen = () => { cdRemote.status = "listening"; };
+        es.onerror = () => { cdRemote.status = "reconnecting"; };   // EventSource retries by itself
+        es.onmessage = e => {
+          try {
+            const ev = JSON.parse(e.data);
+            if (ev.event && ev.event !== "message") return;
+            handler(ev, JSON.parse(ev.message));
+          } catch (err) { /* ignore anything that isn't ours */ }
+        };
+      }
+    };
+  }
+
+  // --- MQTT relay over a secure WebSocket (e.g. the public HiveMQ broker) ---
+  // A tiny MQTT 3.1.1 client: connect, publish and subscribe at QoS 0, keep-alive pings,
+  // and reconnect with back-off. WebSockets aren't subject to the cross-site rules that
+  // stopped ntfy.sh, and no library or account is needed.
+  function mqttRelay(url, topic) {
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const cid = "xmascd" + Math.random().toString(36).slice(2, 12);
+    let ws = null, ready = false, buf = new Uint8Array(0), pid = 1, pinger = null, retry = 2000;
+    let pending = [], subscribed = false, onMsg = null;
+    const str = t => { const b = enc.encode(t); return [b.length >> 8, b.length & 255].concat(Array.from(b)); };
+    const packet = (type, body) => {
+      const len = []; let n = body.length;
+      do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; len.push(d); } while (n > 0);
+      return new Uint8Array([type].concat(len, body));
+    };
+    const subPacket = () => { const p = pid++ & 0xffff || 1; return packet(0x82, [p >> 8, p & 255].concat(str(topic), [0])); };
+
+    function connect() {
+      cdRemote.status = "connecting";
+      try { ws = new WebSocket(url, "mqtt"); } catch (e) { return later(); }
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => ws.send(packet(0x10, str("MQTT").concat([4, 0x02, 0, 60], str(cid))));
+      ws.onmessage = e => { const d = new Uint8Array(e.data), b = new Uint8Array(buf.length + d.length);
+                            b.set(buf); b.set(d, buf.length); buf = b; parse(); };
+      ws.onclose = () => { ready = false; clearInterval(pinger); later(); };
+      ws.onerror = () => {};                             // onclose follows and handles it
+    }
+    function later() {
+      cdRemote.status = "reconnecting";
+      setTimeout(connect, retry); retry = Math.min(retry * 2, 60000);
+    }
+    function parse() {
+      for (;;) {
+        if (buf.length < 2) return;
+        let len = 0, mul = 1, i = 1, b;
+        do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while (b & 128);
+        if (buf.length < i + len) return;
+        const type = buf[0], body = buf.subarray(i, i + len);
+        buf = buf.slice(i + len);
+        if (type === 0x20) {                             // CONNACK
+          if (body[1] !== 0) { ws.close(); return; }
+          ready = true; retry = 2000;
+          cdRemote.status = projector ? "connected" : "ready";
+          if (subscribed) ws.send(subPacket());
+          pending.forEach(p => { ws.send(p.pkt); p.done(); }); pending = [];
+          pinger = setInterval(() => { if (ready) ws.send(new Uint8Array([0xc0, 0])); }, 30000);
+        } else if (type === 0x90) {                      // SUBACK
+          cdRemote.status = "listening";
+        } else if ((type >> 4) === 3 && onMsg) {         // PUBLISH
+          const tl = (body[0] << 8) | body[1];
+          let off = 2 + tl;
+          if ((type >> 1) & 3) off += 2;                 // QoS 1/2 carry a packet id
+          try { onMsg(JSON.parse(dec.decode(body.subarray(off)))); } catch (e) {}
+        }
+      }
+    }
+    connect();
+    return {
+      name: "mqtt",
+      send(action) {
+        const id = Math.random().toString(36).slice(2, 12);
+        const pkt = packet(0x30, str(topic).concat(Array.from(enc.encode(JSON.stringify({ action, from: clientId, id })))));
+        const done = () => toast("Sent to the window ✓");
+        if (ready) { ws.send(pkt); done(); }
+        else if (pending.length < 3) pending.push({ pkt, done });   // sent once connected
+      },
+      listen(handler) {
+        // MQTT keeps no history, so presses made while this projector was off can't be caught up
+        onMsg = msg => handler({ id: msg.id, time: Math.floor(Date.now() / 1000) }, msg);
+        subscribed = true;
+        if (ready) ws.send(subPacket());
+      }
+    };
   }
 
   // --- Press counts (projector only), kept in this browser's storage ---
-  // Each projector counts the presses it receives. On start it also collects presses the
-  // relay is still holding (ntfy.sh keeps them about 12 hours) from while it was off.
+  // Each projector counts the presses it receives. With a self-hosted ntfy relay it also
+  // collects, on start, presses the relay is still holding from while it was off.
   // Duplicates are skipped by message id. Add &reset to the address once to zero the counts.
   const loadedAt = Date.now();
   let counts = { flurry: 0, fireworks: 0, days: {}, ids: [], lastTime: 0 };
@@ -331,25 +431,16 @@ if (typeof document !== "undefined") {
   const lastSeen = {};
   function listen() {
     setupCounts();
-    // since= asks the relay for presses made while this projector was off
-    const es = new EventSource(relayUrl + "/sse?since=" + (counts.lastTime || "all"));
-    es.onopen = () => { cdRemote.status = "listening"; };
-    es.onerror = () => { cdRemote.status = "reconnecting"; };   // EventSource retries by itself
-    es.onmessage = e => {
-      try {
-        const ev = JSON.parse(e.data);
-        if (ev.event && ev.event !== "message") return;
-        const msg = JSON.parse(ev.message);
-        if (msg.from === clientId || !["flurry", "fireworks"].includes(msg.action)) return;
-        if (!countPress(ev, msg.action)) return;      // already counted (a repeat after reconnecting)
-        if (ev.time && ev.time * 1000 < loadedAt - 10000) return;   // catch-up: count, don't replay
-        const now = performance.now();               // at most one of each per 0.7 s
-        if (now - (lastSeen[msg.action] || 0) < 700) return;
-        lastSeen[msg.action] = now;
-        cdRemote.received.push(msg.action);
-        doAction(msg.action);
-      } catch (err) { /* ignore anything that isn't ours */ }
-    };
+    relay.listen((ev, msg) => {
+      if (!msg || msg.from === clientId || ["flurry", "fireworks"].indexOf(msg.action) < 0) return;
+      if (!countPress(ev, msg.action)) return;        // already counted (a repeat after reconnecting)
+      if (ev.time && ev.time * 1000 < loadedAt - 10000) return;   // catch-up: count, don't replay
+      const now = performance.now();                 // at most one of each per 0.7 s
+      if (now - (lastSeen[msg.action] || 0) < 700) return;
+      lastSeen[msg.action] = now;
+      cdRemote.received.push(msg.action);
+      doAction(msg.action);
+    });
   }
 
   let toastTimer;
